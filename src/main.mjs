@@ -8,8 +8,9 @@ import { callModel, imageRejected, toolsRejected } from "./llm.mjs";
 import { complete, log, setLogLevel } from "./log.mjs";
 import { notify } from "./notify.mjs";
 import { APP, FIX_HINT, PARAMS } from "./platform.mjs";
+import { recallConversation, rememberConversation } from "./session.mjs";
 import { loadArgs } from "./settings.mjs";
-import { SIRI_VISION_MODEL_ID, buildComposeBody, buildSiriBody, buildSiriImageBody, deriveSummary, describeShape, detectRequest, parseSiriRequest, stripImages, userText } from "./siri.mjs";
+import { IMAGE_GONE, SIRI_VISION_MODEL_ID, buildComposeBody, buildSiriBody, buildSiriImageBody, deriveSummary, describeShape, detectRequest, newSessionId, parseSiriRequest, sessionIdOf, stripImages, userText } from "./siri.mjs";
 import { recordPass, recordRequest } from "./state.mjs";
 import { noVisionText, visionSummary } from "./vision.mjs";
 
@@ -64,19 +65,19 @@ function readRequest(raw, headers) {
 }
 
 /**
- * 请求模型。模型或中转不支持工具调用时，去掉工具再试一次（这时只能聊天，不能画图）。
- * @param {object} cfg resolveConfig 的成功结果
+ * 请求模型。模型或中转不支持工具调用时，去掉工具再试一次（这时只能聊天，不能画图、不能联网搜索）。
+ * @param {object} cfg resolveConfig 的成功结果（有 serverTools 的话一并带上）
  * @param {object[]} input 内部消息
  * @param {object[]|undefined} tools 可以让模型调用的工具
  * @param {() => number} left 还剩多少秒
- * @returns {Promise<{text:string,toolCalls:object[]}>} 模型的回答
+ * @returns {Promise<{text:string,toolCalls:object[],annotations?:object[]}>} 模型的回答
  */
 async function askModel(cfg, input, tools, left) {
 	try {
-		return await callModel(cfg, input, { tools, timeout: left() });
+		return await callModel(cfg, input, { tools, serverTools: cfg.serverTools, timeout: left() });
 	} catch (error) {
-		if (!tools || !toolsRejected(error) || left() < MIN_SECONDS) throw error;
-		log.warn("模型或中转不支持工具调用，改用普通对话（这样不能画图）");
+		if (!(tools || cfg.serverTools) || !toolsRejected(error) || left() < MIN_SECONDS) throw error;
+		log.warn("模型或中转不支持工具调用，改用普通对话（不能画图，也不能联网搜索）");
 		return callModel(cfg, input, { timeout: left() });
 	}
 }
@@ -127,14 +128,14 @@ async function compose(cfg, messages, started) {
  * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} messages 内部消息
  * @param {number} started 开始时间（毫秒），用来算还剩多少时间
- * @returns {Promise<{ok:boolean,kind:"text",text:string,error?:string}>} 本次结果；失败时 text 是给用户看的说明
+ * @returns {Promise<{ok:boolean,kind:"text",text:string,annotations?:object[],error?:string}>} 本次结果；失败时 text 是给用户看的说明
  */
 async function see(cfg, messages, started) {
 	if (!cfg.vision) return { ok: false, kind: "text", text: noVisionText(cfg), error: "当前模型不支持识图" };
 	try {
 		const reply = await callModel(cfg, messages, { system: cfg.visionPrompt, timeout: secondsLeft(started, cfg.timeout) });
 		const text = reply.text.trim();
-		return text ? { ok: true, kind: "text", text } : failure(cfg, "模型没有返回内容。");
+		return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : failure(cfg, "模型没有返回内容。");
 	} catch (error) {
 		return failure(cfg, reasonOf(error), imageHint(error));
 	}
@@ -145,7 +146,7 @@ async function see(cfg, messages, started) {
  * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} messages 内部消息
  * @param {number} started 开始时间（毫秒），用来算还剩多少时间
- * @returns {Promise<{ok:boolean,kind:"text"|"image",text:string,error?:string,image?:object}>} 本次结果；失败时 text 是给用户看的说明
+ * @returns {Promise<{ok:boolean,kind:"text"|"image",text:string,annotations?:object[],error?:string,image?:object}>} 本次结果；失败时 text 是给用户看的说明；annotations 是联网搜索的来源引用
  */
 async function converse(cfg, messages, started) {
 	const left = () => secondsLeft(started, cfg.timeout);
@@ -161,19 +162,37 @@ async function converse(cfg, messages, started) {
 	const call = reply.toolCalls.find(item => item.name === IMAGE_TOOL.name);
 	if (call) return drawImage(cfg, messages, call, reply.text, left);
 	const text = reply.text.trim();
-	return text ? { ok: true, kind: "text", text } : fail("模型没有返回内容。");
+	return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : fail("模型没有返回内容。");
+}
+
+/**
+ * 这条请求属于哪段会话、前文是什么。追问发往 /v1/sessions/<会话号>/responses，请求里只有新的一句话，
+ * 前文要从自己存的对话里取回来，接在新的话前面；第一次提问就新开一个会话号。
+ * @param {string|undefined} url `$request.url`
+ * @param {object[]} asked 请求里的内部消息
+ * @returns {{session:{id:string,resumed:boolean},messages:object[]}} 会话，以及要发给模型的完整消息
+ */
+function openSession(url, asked) {
+	const id = sessionIdOf(url);
+	if (!id) return { session: { id: newSessionId(), resumed: false }, messages: asked };
+	// 请求里已经带着之前的回答，说明发来的就是完整的对话，不用再接
+	const before = asked.some(message => message.role === "assistant") ? [] : recallConversation(id);
+	const photos = before.flatMap(message => message.parts).filter(part => part.type === "image").length;
+	if (before.length) log.info(`追问：带上前文 ${before.length} 条，照片 ${photos} 张`);
+	else log.warn("追问：没找到这段对话的前文（已过期或没存下来），只按这一句回答");
+	return { session: { id, resumed: true }, messages: [...before, ...asked] };
 }
 
 /**
  * 按请求种类把结果包成响应体：写作工具要 {body, refinements}，Siri 要文字或图片回答。
- * @param {{mode:"chat"|"compose",feature:string,contentKey:string,outcome:object,messages:object[],continueUrl:string}} options mode 是请求种类；contentKey 是请求要求的放正文的键；outcome 是本次结果；messages 用来取标题
+ * @param {{mode:"chat"|"compose",feature:string,contentKey:string,outcome:object,messages:object[],continueUrl:string,session:{id:string,resumed:boolean}}} options mode 是请求种类；contentKey 是请求要求的放正文的键；outcome 是本次结果；messages 用来取标题；session 是这条响应所属的会话
  * @returns {string} 完整的 SSE 文本
  */
-function buildBody({ mode, feature, contentKey, outcome, messages, continueUrl }) {
-	if (mode === "compose") return buildComposeBody({ text: outcome.text, refinements: outcome.refinements ?? BLANK_REFINEMENTS, contentKey, continueUrl });
-	if (feature === "vision") return buildSiriBody({ text: outcome.text, continueUrl, summary: visionSummary(outcome.text), model: SIRI_VISION_MODEL_ID });
+function buildBody({ mode, feature, contentKey, outcome, messages, continueUrl, session }) {
+	if (mode === "compose") return buildComposeBody({ text: outcome.text, refinements: outcome.refinements ?? BLANK_REFINEMENTS, contentKey, continueUrl, session });
+	if (feature === "vision") return buildSiriBody({ text: outcome.text, continueUrl, summary: visionSummary(outcome.text), model: SIRI_VISION_MODEL_ID, session, annotations: outcome.annotations });
 	const summary = deriveSummary(messages);
-	return outcome.ok && outcome.kind === "image" ? buildSiriImageBody({ ...outcome.image, caption: outcome.text, summary, continueUrl }) : buildSiriBody({ text: outcome.text, continueUrl, summary });
+	return outcome.ok && outcome.kind === "image" ? buildSiriImageBody({ ...outcome.image, caption: outcome.text, summary, continueUrl, session }) : buildSiriBody({ text: outcome.text, continueUrl, summary, session, annotations: outcome.annotations });
 }
 
 /**
@@ -198,12 +217,13 @@ export async function run() {
 			return finish({});
 		}
 
-		const { messages, mode, contentKey, feature } = request;
+		const { mode, contentKey, feature } = request;
 		if (!isEnabled(args, feature)) {
 			log.info(`${FEATURE_NAMES[feature]}已在设置里关闭，原样放行`);
 			recordPass(feature);
 			return finish({});
 		}
+		const { session, messages } = openSession(globalThis.$request?.url, request.messages);
 		const cfg = resolveConfig(args);
 		const started = Date.now();
 		const outcome = cfg.ok ? await (mode === "compose" ? compose : feature === "vision" ? see : converse)(cfg, messages, started) : { ok: false, kind: "text", text: lines("还没配置好", `原因：${cfg.error}`, `处理：${FIX_HINT}`), error: cfg.error };
@@ -211,8 +231,14 @@ export async function run() {
 		recordRequest({ ok: outcome.ok, kind: outcome.kind, feature, provider: cfg.provider, label: cfg.label, model: cfg.model, ms, chars: outcome.text.length, error: outcome.error });
 		log.info(`${outcome.kind === "image" ? "绘图" : ACTION[feature]} ${cfg.label ?? "-"} ${cfg.model ?? "-"} ${outcome.ok ? "成功" : `失败：${outcome.error}`} · ${ms} 毫秒 · ${outcome.text.length} 字`);
 
+		if (outcome.ok) {
+			// 模型看不见照片就不存：存了也用不上，还占着本地存储
+			const talk = cfg.vision ? messages : stripImages(messages, IMAGE_GONE);
+			rememberConversation(session.id, [...talk, { role: "assistant", parts: [{ type: "text", text: outcome.text }] }]);
+		}
+
 		const continueUrl = cfg.site || FALLBACK_SITE;
-		const body = buildBody({ mode, feature, contentKey, outcome, messages, continueUrl });
+		const body = buildBody({ mode, feature, contentKey, outcome, messages, continueUrl, session });
 		finish({ response: { status: 200, headers: SSE_HEADERS, body } });
 	} catch (error) {
 		log.error(reasonOf(error));

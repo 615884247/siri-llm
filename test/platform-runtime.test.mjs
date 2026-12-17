@@ -7,10 +7,10 @@ import { bundleOptions } from "../bundle-options.mjs";
 import { bytesToBase64 } from "../src/bytes.mjs";
 import { ENTRY_PATH, OAUTH_HOST, PANEL_PATH, SIRI_HOST } from "../src/constants.mjs";
 import { fakePng, joinDeltas, parseFrames, reply, siriBody, startFakeProvider, startUpstream } from "./helpers.mjs";
-import { createLoon, createQuantumultX, createStash } from "./platform-env.mjs";
+import { createLoon, createQuantumultX, createShadowrocket, createStash } from "./platform-env.mjs";
 
 /**
- * 在 Quantumult X、Loon、Stash 的模拟环境里跑最终打包出来的脚本（和 bundle.test.mjs 一样用发布的文件，不用源码）。
+ * 在 Quantumult X、Loon、Stash、Shadowrocket 的模拟环境里跑最终打包出来的脚本（和 bundle.test.mjs 一样用发布的文件，不用源码）。
  * 模拟环境只有各自工具的全局变量；只验证脚本和各工具文档里写的接口对得上，不等于真机验证。
  */
 const { outputFiles } = await build({ ...bundleOptions, write: false, logLevel: "silent" });
@@ -30,7 +30,7 @@ function run(env, file, { argument, body, url = SIRI_URL, headers = {}, method =
 	return env.waitDone();
 }
 
-/** Quantumult X 和 Stash 没有模块参数：设置只能是设置面板存下来的 */
+/** Quantumult X 没有模块参数，Stash 的覆写参数要自己传 $argument：不传时设置只能是设置面板存下来的 */
 const saveSettings = (env, settings) => env.store.set("SiriLLMSettings", JSON.stringify(settings));
 const relaySettings = up => ({ Provider: "relay", RelayURL: `${up.url}/v1`, RelayModel: "m", RelayKey: "k" });
 
@@ -189,11 +189,78 @@ test("Stash：恢复设置写成空串（没有删除接口），读取仍然正
 	assert.equal(state.values.Timeout, "60");
 });
 
-test("Stash：没有模块参数，配置没填好时提示去设置面板；本地响应还是 { response }", async () => {
+test("Stash：配置没填好时提示去覆写参数或设置面板补；本地响应还是 { response }", async () => {
 	const stash = createStash();
 	const out = await run(stash, "SiriLLM.request.js", { body: ask });
 	assert.equal(out.response.status, 200);
-	assert.equal(joinDeltas(parseFrames(out.response.body)).json.content, "还没配置好\n原因：Grok 的密钥（GrokKey）没填。\n处理：请在设置面板里补上（iOS 设置 > 千问 > 反馈与申诉）。");
+	assert.equal(joinDeltas(parseFrames(out.response.body)).json.content, "还没配置好\n原因：Grok 的密钥（GrokKey）没填。\n处理：请在 Stash 的覆写参数里补上，或在设置面板里补上（iOS 设置 > 千问 > 反馈与申诉）。");
+});
+
+/** 覆写里 argument 的写法被 Stash 代入后的样子：每项参数的 JSON 值，开关是 true / false */
+const stashArgument = values => JSON.stringify(values);
+
+test("Stash：覆写参数——$argument 是 JSON 文本、开关是 true / false，请求走通；关掉对话就原样放行", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply("来自 Stash 的回答")));
+	t.after(() => up.close());
+	const stash = createStash();
+	const values = { ...relaySettings(up), ImageProvider: "", MaxTokens: "", Timeout: "60", EnableChat: true, EnableCompose: true, EnableVision: true, EnableAccount: true, LogLevel: "WARN" };
+	const out = await run(stash, "SiriLLM.request.js", { body: ask, argument: stashArgument(values) });
+	assert.equal(out.response.status, 200);
+	assert.equal(joinDeltas(parseFrames(out.response.body)).json.content, "来自 Stash 的回答");
+	assert.equal(up.requests[0].headers.authorization, "Bearer k");
+
+	const off = await run(stash, "SiriLLM.request.js", { body: ask, argument: stashArgument({ ...values, EnableChat: false }) });
+	assert.equal(JSON.stringify(off), "{}", "关掉的原样放行");
+	assert.equal(up.requests.length, 1, "放行时不再请求你的模型");
+});
+
+test("Stash：设置面板里存下的设置盖过覆写参数，清掉之后回到覆写参数", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply("好")));
+	t.after(() => up.close());
+	const stash = createStash();
+	const argument = stashArgument({ ...relaySettings(up), RelayModel: "from-params" });
+	await run(stash, "SiriLLM.request.js", { body: ask, argument });
+	saveSettings(stash, { RelayModel: "from-panel" });
+	await run(stash, "SiriLLM.request.js", { body: ask, argument });
+	stash.store.set("SiriLLMSettings", "");
+	await run(stash, "SiriLLM.request.js", { body: ask, argument });
+	assert.deepEqual(up.requests.map(request => request.body.model), ["from-params", "from-panel", "from-params"]);
+});
+
+test("Stash：值里有引号、换行、& = 和 ${args.x} 字样也原样收到", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply("好")));
+	t.after(() => up.close());
+	const stash = createStash();
+	const system = '回答要"简短"\n不要用 & = % + 这些字符\\，也别展开 ${args.RelayKey}';
+	await run(stash, "SiriLLM.request.js", { body: ask, argument: stashArgument({ ...relaySettings(up), SystemPrompt: system }) });
+	assert.ok(up.requests[0].body.messages[0].content.startsWith(`${system}\n`), "系统提示词原样放在最前面（后面会附上当前时间）");
+});
+
+test("Stash：首页磁贴和设置面板也读覆写参数，面板里没存过的项显示覆写参数里的值", async () => {
+	const stash = createStash();
+	const argument = stashArgument({ Provider: "relay", RelayURL: "http://127.0.0.1:9/v1", RelayModel: "m", RelayKey: "k", EnableCompose: false });
+	const tile = await run(stash, "SiriLLM.panel.js", { argument });
+	assert.match(tile.content, /对话 {2}中转 · m/);
+
+	const origin = `https://${OAUTH_HOST}`;
+	const entry = await run(stash, "SiriLLM.web.js", { url: `${origin}${ENTRY_PATH}`, method: "GET", argument });
+	const token = new URL(entry.response.headers.Location).searchParams.get("t");
+	const state = JSON.parse((await run(stash, "SiriLLM.web.js", { url: `${origin}${PANEL_PATH}api/state`, headers: { "x-siri-token": token, "sec-fetch-site": "same-origin" }, body: "{}", argument })).response.body);
+	assert.equal(state.values.RelayModel, "m");
+	assert.equal(state.values.EnableCompose, "0", "开关的 false 变成 0");
+	assert.deepEqual(state.saved, [], "覆写参数不算面板存下的设置");
+});
+
+test("Stash：没被代入的参数模板（Stash 5.0 以前不认覆写参数）当作没有参数，设置面板里的设置照常生效", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply("来自面板设置的回答")));
+	t.after(() => up.close());
+	const template = '{"Provider":${args.Provider|json},"RelayURL":${args.RelayURL|json},"EnableChat":${args.EnableChat|json}}';
+	const stash = createStash();
+	const broken = await run(stash, "SiriLLM.request.js", { body: ask, argument: template });
+	assert.match(joinDeltas(parseFrames(broken.response.body)).json.content, /Grok 的密钥（GrokKey）没填/);
+	saveSettings(stash, relaySettings(up));
+	const out = await run(stash, "SiriLLM.request.js", { body: ask, argument: template });
+	assert.equal(joinDeltas(parseFrames(out.response.body)).json.content, "来自面板设置的回答");
 });
 
 test("Stash：首页磁贴拿到的是 title / content / backgroundColor / icon（没有 Surge 的 style），颜色和图标跟着状态", async () => {
@@ -208,8 +275,8 @@ test("Stash：首页磁贴拿到的是 title / content / backgroundColor / icon�
 	assert.match(ready.content, /对话 {2}中转 · m/);
 });
 
-test("设置面板页面带着各工具的名字：Loon、Stash 也一样", async () => {
-	for (const [name, env] of [["Loon", createLoon()], ["Stash", createStash()]]) {
+test("设置面板页面带着各工具的名字：Loon、Stash、Shadowrocket 也一样", async () => {
+	for (const [name, env] of [["Loon", createLoon()], ["Stash", createStash()], ["Shadowrocket", createShadowrocket()]]) {
 		const origin = `https://${OAUTH_HOST}`;
 		const entry = await run(env, "SiriLLM.web.js", { url: `${origin}${ENTRY_PATH}`, method: "GET" });
 		const token = new URL(entry.response.headers.Location).searchParams.get("t");
@@ -218,21 +285,69 @@ test("设置面板页面带着各工具的名字：Loon、Stash 也一样", asyn
 	}
 });
 
-test("画图成功后图片放得进 Loon / Stash 的存储（超过 5 张时旧图被删，Loon 上真删、Stash 上写空串）", async t => {
+test("Shadowrocket：请求脚本走通对话、只交 response（同 Surge）、Policy 由 util 写成 X-Surge-Proxy 头、配置缺失提示去设置面板、放行返回 {}", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply("来自 Shadowrocket 的回答")));
+	t.after(() => up.close());
+	const rocket = createShadowrocket();
+
+	const missing = await run(rocket, "SiriLLM.request.js", { body: ask });
+	assert.deepEqual(Object.keys(missing), ["response"]);
+	assert.equal(joinDeltas(parseFrames(missing.response.body)).json.content, "还没配置好\n原因：Grok 的密钥（GrokKey）没填。\n处理：请在设置面板里补上（iOS 设置 > 千问 > 反馈与申诉）。");
+
+	saveSettings(rocket, { ...relaySettings(up), Policy: "Proxy" });
+	const out = await run(rocket, "SiriLLM.request.js", { body: ask });
+	assert.equal(out.response.status, 200);
+	assert.deepEqual(Object.keys(out), ["response"]);
+	assert.equal(joinDeltas(parseFrames(out.response.body)).json.content, "来自 Shadowrocket 的回答");
+	assert.equal(up.requests[0].headers["x-surge-proxy"], "Proxy");
+
+	const passThrough = await run(rocket, "SiriLLM.request.js", { body: JSON.stringify({ hello: 1 }) });
+	assert.equal(JSON.stringify(passThrough), "{}");
+});
+
+test("Shadowrocket：恢复设置写成空串（没有删除接口），读取回到默认值", async () => {
+	const rocket = createShadowrocket();
+	const origin = `https://${OAUTH_HOST}`;
+	const entry = await run(rocket, "SiriLLM.web.js", { url: `${origin}${ENTRY_PATH}`, method: "GET" });
+	const token = new URL(entry.response.headers.Location).searchParams.get("t");
+	const postRaw = (action, body) => run(rocket, "SiriLLM.web.js", { url: `${origin}${PANEL_PATH}api/${action}`, headers: { "x-siri-token": token, "sec-fetch-site": "same-origin" }, body: JSON.stringify(body) });
+
+	const saved = await postRaw("save", { set: { Timeout: "45" } });
+	assert.equal(JSON.parse(saved.response.body).ok, true);
+	assert.equal(JSON.parse(rocket.store.get("SiriLLMSettings")).Timeout, "45");
+
+	assert.equal(JSON.parse((await postRaw("reset", {})).response.body).ok, true);
+	assert.equal(rocket.store.get("SiriLLMSettings"), "");
+	const state = JSON.parse((await postRaw("state", {})).response.body);
+	assert.equal(state.ok, true);
+	assert.equal(state.values.Timeout, "60");
+});
+
+test("画图成功后图片放得进 Loon / Stash / Shadowrocket 的存储（超过 5 张时旧图被删，Loon 真删、Stash 和 Shadowrocket 写空串）", async t => {
 	const png = fakePng(100, 100, 200);
 	const up = await startFakeProvider({
 		chat: () => ({ body: toolCall({ prompt: "p", caption: "图" }) }),
 		image: () => ({ body: { data: [{ b64_json: bytesToBase64(png) }] } }),
 	});
 	t.after(() => up.close());
-	for (const [name, env] of [["Loon", createLoon()], ["Stash", createStash()]]) {
+	for (const [name, env] of [["Loon", createLoon()], ["Stash", createStash()], ["Shadowrocket", createShadowrocket()]]) {
 		const argument = name === "Loon" ? { ...relaySettings(up), ImageProvider: "relay", ImageModel: "img" } : undefined;
 		if (!argument) saveSettings(env, { ...relaySettings(up), ImageProvider: "relay", ImageModel: "img" });
-		for (let i = 0; i < 7; i++) await run(env, "SiriLLM.request.js", { body: JSON.stringify(siriBody([{ type: "text", text: `嘿Siri让千问画图${i}` }])), argument });
+		let lastUrl = "";
+		for (let i = 0; i < 7; i++) {
+			const res = await run(env, "SiriLLM.request.js", { body: JSON.stringify(siriBody([{ type: "text", text: `嘿Siri让千问画图${i}` }])), argument });
+			const added = parseFrames(res.response.body).find(f => f.event.endsWith("images[].added"));
+			if (added) lastUrl = added.data["session.response.choices[].items[].image_generator_call.images[].added"].image.url;
+		}
 		const keys = [...env.store.keys()].filter(key => key.startsWith("SiriLLMImage_"));
 		const live = keys.filter(key => env.store.get(key) !== "");
 		assert.equal(live.length, 5, `${name} 只留最新的 5 张`);
 		if (name === "Loon") assert.equal(keys.length, 5, "Loon 上旧的真删掉了");
-		else assert.equal(keys.length, 7, "Stash 上旧的被写成空串");
+		else assert.equal(keys.length, 7, `${name} 上旧的被写成空串`);
+		if (name === "Shadowrocket") {
+			const served = await run(env, "SiriLLM.image.js", { url: lastUrl, method: "GET" });
+			assert.equal(served.response.status, 200);
+			assert.ok(Buffer.from(served.response.body).equals(Buffer.from(png)));
+		}
 	}
 });

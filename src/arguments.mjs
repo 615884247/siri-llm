@@ -14,25 +14,27 @@ const official = id => {
 	];
 };
 
-const ON_OFF = ["1", "0"];
+/** 开关类参数的取值：1 开 0 关（Stash 的覆写参数里做成开关） */
+export const ON_OFF = ["1", "0"];
 
 /**
  * 模块参数表：名称、默认值、说明（desc 数组的每一项占一行）。
- * 模块文件里的 #!arguments、#!arguments-desc 和脚本的 argument 都由它生成，不会和代码对不上。
- * options 是只能从几个值里选的参数（Loon 的插件参数里做成下拉）。
+ * Surge 的 #!arguments、#!arguments-desc，Loon 的 [Argument]，Stash 的 arguments，还有各脚本的 argument 都由它生成，不会和代码对不上。
+ * options 是只能从几个值里选的参数（Loon 里做成下拉，Stash 里做成单选列表或开关）。
  */
 export const ARGUMENTS = [
 	{
 		name: "Provider",
 		value: DEFAULT_PROVIDER,
 		options: Object.keys(PROVIDERS),
-		desc: ["[对话] 现在用哪一家", "    ├ grok: Grok（xAI）", "    ├ claude: Claude（Anthropic）", "    ├ openai: GPT（OpenAI）", "    ├ gemini: Gemini（Google）", "    ├ deepseek: DeepSeek", "    └ relay: 普通中转（OpenAI 兼容）", "想换一家，只改这一项。"],
+		desc: ["[对话] 现在用哪一家", "    ├ grok: Grok（xAI）", "    ├ claude: Claude（Anthropic）", "    ├ openai: ChatGPT（OpenAI）", "    ├ gemini: Gemini（Google）", "    ├ deepseek: DeepSeek", "    └ relay: 普通中转（OpenAI 兼容）", "想换一家，只改这一项。"],
 	},
 	...["grok", "claude", "openai", "gemini", "deepseek"].flatMap(official),
 	{ name: "RelayURL", value: "", desc: ["[中转] 地址", "写到 /v1 为止，例如 https://example.com/v1。", "只写域名时会自动补上 /v1。"] },
 	{ name: "RelayKey", value: "", desc: ["[中转] 密钥", "自己搭的中转不需要密钥时可以留空。"] },
 	{ name: "RelayModel", value: "", desc: ["[中转] 模型名称", "按中转给的名称填写，必填。"] },
 	{ name: "RelayFormat", value: "openai", options: ["openai", "anthropic"], desc: ["[中转] 接口格式", "    ├ openai: OpenAI 格式（绝大多数中转）", "    └ anthropic: Claude 格式", "不确定就保持 openai。"] },
+	{ name: "WebSearch", value: "0", options: ON_OFF, desc: ["[联网] DeepSeek 联网搜索", "    ├ 1: 先上网搜索再回答，附来源卡片，这时不能画图", "    └ 0: 不联网（默认）", "只有 DeepSeek 的 deepseek-flash 支持。"] },
 	{
 		name: "ImageProvider",
 		value: "",
@@ -42,7 +44,7 @@ export const ARGUMENTS = [
 	{ name: "SystemPrompt", value: "", desc: ["[通用] 系统提示词", "留空用内置的。", "里面不要出现英文双引号。"] },
 	{ name: "ComposePrompt", value: "", desc: ["[创作] 系统提示词", "写作工具里的「撰写」用。留空用内置的。", "里面不要出现英文双引号。", "输出格式的要求（正文加三条修改建议）会自动附在后面，不用写。"] },
 	{ name: "VisionPrompt", value: "", desc: ["[视觉智能] 系统提示词", "相机识图用。留空用内置的。", "里面不要出现英文双引号。"] },
-	{ name: "MaxTokens", value: "", desc: ["[通用] 回答最多多少 token", "留空由服务商决定（Claude 默认 4096）。"] },
+	{ name: "MaxTokens", value: "", desc: ["[通用] 回答最多多少 token", "留空由服务商决定（Claude 默认 16000）。"] },
 	{ name: "Timeout", value: "60", desc: ["[通用] 最多等多少秒", "要等模型写完才会显示，画图更慢。", "范围 10 到 110，默认 60。"] },
 	{ name: "Policy", value: "", desc: ["[通用] 请求模型时走哪个策略", "留空按你的规则自动选。", "连不上时，填你的代理策略组名称。"] },
 	{
