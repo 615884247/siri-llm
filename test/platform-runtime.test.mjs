@@ -189,6 +189,21 @@ test("Stash：恢复设置写成空串（没有删除接口），读取仍然正
 	assert.equal(state.values.Timeout, "60");
 });
 
+test("Stash：有请求体时显式带 Content-Length（按 UTF-8 字节数），不让网关只收到 chunked", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply("pong")));
+	t.after(() => up.close());
+	const stash = createStash();
+	saveSettings(stash, relaySettings(up));
+	await run(stash, "SiriLLM.request.js", { body: ask });
+	const call = stash.calls.find(item => /^post$/i.test(item.method) && item.url === `${up.url}/v1/chat/completions`);
+	assert.ok(call, "请求已经发出");
+	assert.equal(Object.prototype.toString.call(call.body), "[object Uint8Array]", "请求体传 Uint8Array，Stash 才不会用 chunked");
+	assert.equal(call.headers["Content-Length"], String(call.body.byteLength));
+	assert.equal(up.requests[0].headers["content-length"], call.headers["Content-Length"], "上游收到同样的固定长度");
+	assert.match(Buffer.from(call.body).toString("utf8"), /"content":"你好"/);
+	assert.match(Buffer.from(call.body).toString("utf8"), /"role":"system"/);
+});
+
 test("Stash：配置没填好时提示去覆写参数或设置面板补；本地响应还是 { response }", async () => {
 	const stash = createStash();
 	const out = await run(stash, "SiriLLM.request.js", { body: ask });
@@ -350,4 +365,25 @@ test("画图成功后图片放得进 Loon / Stash / Shadowrocket 的存储（超
 			assert.ok(Buffer.from(served.response.body).equals(Buffer.from(png)));
 		}
 	}
+});
+
+test("Stash：打包后的 Siri 绘图脚本忽略覆写参数或旧面板设置残留的 ImageThinkingLevel", async t => {
+	const png = fakePng(64, 64);
+	const up = await startFakeProvider({
+		chat: () => ({ body: toolCall({ prompt: "a cat", caption: "一只猫" }) }),
+		image: req => ("reasoning_effort" in req.body ? { status: 400, body: { error: { message: "unsupported reasoning_effort" } } } : { body: { data: [{ b64_json: bytesToBase64(png) }] } }),
+	});
+	t.after(() => up.close());
+	const stash = createStash();
+	const values = { ...relaySettings(up), ImageProvider: "relay", ImageModel: "gpt-image-2.6-flare", ImageThinkingLevel: "low" };
+	const body = JSON.stringify(siriBody([{ type: "text", text: "画一只猫" }]));
+	for (const source of ["覆写参数", "旧面板设置"]) {
+		if (source === "旧面板设置") saveSettings(stash, { ImageThinkingLevel: "low" });
+		const argument = stashArgument({ ...values, ...(source === "旧面板设置" && { ImageThinkingLevel: "" }) });
+		const out = await run(stash, "SiriLLM.request.js", { argument, body });
+		assert.equal(joinDeltas(parseFrames(out.response.body)).json.content, "一只猫", source);
+	}
+	const requests = up.requests.filter(req => req.url.endsWith("/images/generations"));
+	assert.equal(requests.length, 2);
+	for (const req of requests) assert.deepEqual(req.body, { model: "gpt-image-2.6-flare", prompt: "a cat", output_format: "jpeg" });
 });
